@@ -1,0 +1,228 @@
+--- a/src/obs-multi-rtmp.cpp
++++ b/src/obs-multi-rtmp.cpp
+@@ -8,6 +8,7 @@
+ #include <QTcpSocket>
+ #include <QHostAddress>
+ #include <QDateTime>
++#include <QPointer>
+ 
+ #include <QFileDialog>
+ #include <QFile>
+@@ -521,6 +522,9 @@
+     {
+         nlohmann::json root;
+         root["schemaVersion"] = 1;
++        // Capability marker consumed by custom OBS docks. Version 1 enables the
++        // local POST /multi-rtmp/key endpoint; older helpers remain read-only.
++        root["writeApiVersion"] = 1;
+         root["source"] = "obs-multi-rtmp";
+         root["updatedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString();
+         root["targets"] = nlohmann::json::array();
+@@ -537,7 +541,8 @@
+         return QByteArray(text.data(), static_cast<qsizetype>(text.size()));
+     }
+ 
+-    void WriteHttpResponse(QTcpSocket* socket, int statusCode, const QByteArray& reason, const QByteArray& body)
++    void WriteHttpResponse(QTcpSocket* socket, int statusCode, const QByteArray& reason, const QByteArray& body,
++        const QByteArray& allowOrigin = "*")
+     {
+         if (!socket)
+             return;
+@@ -547,9 +552,11 @@
+         response.append(" ");
+         response.append(reason);
+         response.append("\r\nContent-Type: application/json; charset=utf-8\r\n");
+-        response.append("Access-Control-Allow-Origin: *\r\n");
+-        response.append("Access-Control-Allow-Methods: GET, OPTIONS\r\n");
++        response.append("Access-Control-Allow-Origin: ");
++        response.append(allowOrigin);
++        response.append("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+         response.append("Access-Control-Allow-Headers: Content-Type\r\n");
++        response.append("Vary: Origin\r\n");
+         response.append("Cache-Control: no-store, no-cache, must-revalidate\r\n");
+         response.append("Pragma: no-cache\r\nConnection: close\r\nContent-Length: ");
+         response.append(QByteArray::number(body.size()));
+@@ -575,13 +582,19 @@
+                 QObject::connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                     if (!socket || socket->property("monitorRequestHandled").toBool())
+                         return;
++
+                     QByteArray request = socket->property("monitorRequestBuffer").toByteArray();
+                     request += socket->readAll();
+                     socket->setProperty("monitorRequestBuffer", request);
++
+                     const qsizetype headerEnd = request.indexOf("\r\n\r\n");
+-                    if (headerEnd < 0)
++                    if (headerEnd < 0) {
++                        if (request.size() > 16384) {
++                            socket->setProperty("monitorRequestHandled", true);
++                            WriteHttpResponse(socket, 413, "Payload Too Large", QByteArray("{\"error\":\"request too large\"}"));
++                        }
+                         return;
+-                    socket->setProperty("monitorRequestHandled", true);
++                    }
+ 
+                     const QByteArray header = request.left(headerEnd);
+                     const QList<QByteArray> lines = header.split('\n');
+@@ -590,14 +603,124 @@
+                     const QByteArray method = parts.value(0);
+                     const QByteArray path = parts.value(1).split('?').value(0);
+ 
++                    QByteArray origin;
++                    int contentLength = 0;
++                    for (int i = 1; i < lines.size(); ++i) {
++                        const QByteArray line = lines.at(i).trimmed();
++                        const qsizetype separator = line.indexOf(':');
++                        if (separator <= 0)
++                            continue;
++                        const QByteArray name = line.left(separator).trimmed().toLower();
++                        const QByteArray value = line.mid(separator + 1).trimmed();
++                        if (name == "origin")
++                            origin = value;
++                        else if (name == "content-length")
++                            contentLength = value.toInt();
++                    }
++
++                    const QByteArray corsOrigin = origin == "null" ? QByteArray("null") : QByteArray("*");
+                     if (method == "OPTIONS") {
+-                        WriteHttpResponse(socket, 204, "No Content", QByteArray());
++                        socket->setProperty("monitorRequestHandled", true);
++                        WriteHttpResponse(socket, 204, "No Content", QByteArray(), corsOrigin);
+                         return;
+                     }
++
++                    const qsizetype bodyStart = headerEnd + 4;
++                    if (method == "POST" && path == "/multi-rtmp/key") {
++                        // The write endpoint is intentionally limited to local OBS browser docks
++                        // (file:// pages use the opaque Origin "null"). The server itself only
++                        // listens on 127.0.0.1 and never returns credential values.
++                        if (origin != "null") {
++                            socket->setProperty("monitorRequestHandled", true);
++                            WriteHttpResponse(socket, 403, "Forbidden",
++                                QByteArray("{\"error\":\"local OBS dock origin required\"}"), corsOrigin);
++                            return;
++                        }
++                        if (contentLength <= 0 || contentLength > 8192) {
++                            socket->setProperty("monitorRequestHandled", true);
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"invalid request body size\"}"), QByteArray("null"));
++                            return;
++                        }
++                        if (request.size() < bodyStart + contentLength)
++                            return; // Wait for the complete POST body before handling it.
++                        socket->setProperty("monitorRequestHandled", true);
++
++                        const QByteArray body = request.mid(bodyStart, contentLength);
++                        nlohmann::json payload = nlohmann::json::parse(body.toStdString(), nullptr, false);
++                        if (payload.is_discarded() || !payload.is_object() ||
++                            !payload.contains("targetId") || !payload["targetId"].is_string() ||
++                            !payload.contains("streamKey") || !payload["streamKey"].is_string()) {
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"targetId and streamKey are required\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        const std::string targetId = payload["targetId"].get<std::string>();
++                        const std::string streamKey = payload["streamKey"].get<std::string>();
++                        if (targetId.empty() || streamKey.empty() || streamKey.size() > 2048) {
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"target id or stream key is empty/too long\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        auto& targets = GlobalMultiOutputConfig().targets;
++                        auto targetIt = std::find_if(targets.begin(), targets.end(), [&targetId](const auto& target) {
++                            return target && target->id == targetId;
++                        });
++                        if (targetIt == targets.end()) {
++                            WriteHttpResponse(socket, 404, "Not Found",
++                                QByteArray("{\"error\":\"backup target not found\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        bool targetRunning = false;
++                        for (auto* widget : GetAllPushWidgets()) {
++                            if (!widget)
++                                continue;
++                            try {
++                                const auto monitor = nlohmann::json::parse(widget->GetMonitorJson());
++                                const std::string targetStatus = monitor.value("status", std::string());
++                                if (monitor.value("id", std::string()) == targetId &&
++                                    (monitor.value("active", false) || targetStatus == "connecting" || targetStatus == "reconnecting")) {
++                                    targetRunning = true;
++                                    break;
++                                }
++                            } catch (...) {
++                                // Ignore a transient monitor snapshot and continue checking.
++                            }
++                        }
++                        if (targetRunning) {
++                            WriteHttpResponse(socket, 409, "Conflict",
++                                QByteArray("{\"error\":\"stop this backup output before changing its key\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        auto& serviceParams = (*targetIt)->serviceParam;
++                        if (!serviceParams.is_object())
++                            serviceParams = nlohmann::json::object();
++                        const char* keyField = "key";
++                        if (serviceParams.contains("stream_key"))
++                            keyField = "stream_key";
++                        else if (serviceParams.contains("streamKey"))
++                            keyField = "streamKey";
++                        else if (serviceParams.contains("streamkey"))
++                            keyField = "streamkey";
++                        serviceParams[keyField] = streamKey;
++                        SaveMultiOutputConfig();
++
++                        // Never echo or log the supplied stream key.
++                        WriteHttpResponse(socket, 200, "OK",
++                            QByteArray("{\"ok\":true,\"message\":\"backup stream key saved\"}"), QByteArray("null"));
++                        return;
++                    }
++
+                     if (method != "GET" || path != "/multi-rtmp.json") {
++                        socket->setProperty("monitorRequestHandled", true);
+                         WriteHttpResponse(socket, 404, "Not Found", QByteArray("{}"));
+                         return;
+                     }
++                    socket->setProperty("monitorRequestHandled", true);
+                     WriteHttpResponse(socket, 200, "OK", BuildMonitorJson());
+                 });
+                 QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+@@ -725,6 +848,35 @@
+         dock
+     );
+ 
++    // Web-dock helper: open the OBS main Settings dialog through the same
++    // Settings button used by the OBS Controls dock. This is exposed as an
++    // OBS hotkey so a browser dock can invoke it via TriggerHotkeyByName.
++    obs_hotkey_register_frontend(
++        "obs-multi-rtmp.open_obs_settings",
++        "Open OBS Settings Window",
++        [](void* private_data, obs_hotkey_id, obs_hotkey_t*, bool pressed) {
++            if (!pressed)
++                return;
++            auto mainWindow = static_cast<QMainWindow*>(private_data);
++            if (!mainWindow)
++                return;
++            QPointer<QMainWindow> safeMainWindow(mainWindow);
++            QMetaObject::invokeMethod(mainWindow, [safeMainWindow]() {
++                if (!safeMainWindow)
++                    return;
++                auto settingsButton = safeMainWindow->findChild<QPushButton*>("settingsButton");
++                if (settingsButton && settingsButton->isEnabled()) {
++                    settingsButton->click();
++                    return;
++                }
++                auto settingsAction = safeMainWindow->findChild<QAction*>("action_Settings");
++                if (settingsAction && settingsAction->isEnabled())
++                    settingsAction->trigger();
++            }, Qt::QueuedConnection);
++        },
++        mainwin
++    );
++
+     blog(LOG_INFO, TAG "version: %s by SoraYuki https://github.com/sorayuki/obs-multi-rtmp/", PLUGIN_VERSION);
+ 
+     obs_frontend_add_event_callback(
