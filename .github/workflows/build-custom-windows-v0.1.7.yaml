@@ -39,6 +39,9 @@ jobs:
           $sourceRoot = $env:CUSTOM_SOURCE_ROOT
           $patch = Join-Path $env:GITHUB_WORKSPACE '.github/patches/obs-multi-rtmp-v0.1.7.patch'
           if (-not (Test-Path -LiteralPath $patch -PathType Leaf)) { throw "Patch file not found: $patch" }
+          $patchText = [System.IO.File]::ReadAllText($patch)
+          $patchText = $patchText.Replace("`r`n", "`n").Replace("`r", "`n")
+          [System.IO.File]::WriteAllText($patch, $patchText, [System.Text.UTF8Encoding]::new($false))
           git -C $sourceRoot apply --check $patch
           if ($LASTEXITCODE -ne 0) { throw 'The v0.1.7 source patch does not match the v0.1.5 baseline.' }
           git -C $sourceRoot apply $patch
