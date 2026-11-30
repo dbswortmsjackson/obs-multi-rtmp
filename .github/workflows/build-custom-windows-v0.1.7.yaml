@@ -1,4 +1,4 @@
-name: Build Customized OBS Multi-RTMP (Windows x64) v0.1.7
+name: Build Customized OBS Multi-RTMP (Windows x64) v0.1.8
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build OBS Multi-RTMP 0.7.4.5 (custom v0.1.7 - backup stream-key API)
+    name: Build OBS Multi-RTMP 0.7.4.5 (custom v0.1.8 - storage capacity API)
     runs-on: windows-2022
     steps:
       - name: Check out repository
@@ -23,7 +23,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:GITHUB_WORKSPACE 'obs-multi-rtmp-0.7.4.5-ui-custom-v0.1.5-full-source.zip'
           if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "Baseline source archive not found: $archive" }
-          $extractRoot = Join-Path $env:RUNNER_TEMP 'obs-multi-rtmp-ui-custom-v017'
+          $extractRoot = Join-Path $env:RUNNER_TEMP 'obs-multi-rtmp-ui-custom-v018'
           if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }
           New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
           Expand-Archive -LiteralPath $archive -DestinationPath $extractRoot -Force
@@ -32,7 +32,7 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot '.github/scripts/Build-Windows.ps1') -PathType Leaf)) { throw 'Windows build script is missing.' }
           "CUSTOM_SOURCE_ROOT=$sourceRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Apply v0.1.6 and v0.1.7 source changes
+      - name: Apply v0.1.7 baseline and v0.1.8 storage API changes
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -46,13 +46,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The v0.1.7 source patch does not match the v0.1.5 baseline.' }
           git -C $sourceRoot apply $patch
           if ($LASTEXITCODE -ne 0) { throw 'Failed to apply the v0.1.7 source patch.' }
+          $storagePatch = Join-Path $env:GITHUB_WORKSPACE '.github/patches/obs-multi-rtmp-v0.1.8-storage.patch'
+          if (-not (Test-Path -LiteralPath $storagePatch -PathType Leaf)) { throw "Storage API patch not found: $storagePatch" }
+          $storagePatchText = [System.IO.File]::ReadAllText($storagePatch)
+          $storagePatchText = $storagePatchText.Replace("`r`n", "`n").Replace("`r", "`n")
+          [System.IO.File]::WriteAllText($storagePatch, $storagePatchText, [System.Text.UTF8Encoding]::new($false))
+          git -C $sourceRoot apply --check $storagePatch
+          if ($LASTEXITCODE -ne 0) { throw 'The v0.1.8 storage API patch does not match the v0.1.7 source.' }
+          git -C $sourceRoot apply $storagePatch
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to apply the v0.1.8 storage API patch.' }
           $sourceFile = Join-Path $sourceRoot 'src/obs-multi-rtmp.cpp'
-          foreach ($marker in @('writeApiVersion', '/multi-rtmp/key', 'obs-multi-rtmp.open_obs_settings')) {
+          foreach ($marker in @('writeApiVersion', '/multi-rtmp/key', 'storageApiVersion', '/multi-rtmp/storage', 'QStorageInfo')) {
             if (-not (Select-String -LiteralPath $sourceFile -SimpleMatch -Pattern $marker -Quiet)) {
-              throw "Expected v0.1.7 source marker was not found: $marker"
+              throw "Expected v0.1.8 source marker was not found: $marker"
             }
           }
-          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'BUILD_V0.1.7_KO.md') -Destination (Join-Path $sourceRoot 'CUSTOM_BUILD_KO.md') -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'BUILD_V0.1.8_KO.md') -Destination (Join-Path $sourceRoot 'CUSTOM_BUILD_KO.md') -Force
 
       - name: Build plugin
         shell: pwsh
@@ -80,8 +89,8 @@ jobs:
       - name: Upload installable files
         uses: actions/upload-artifact@v4
         with:
-          name: obs-multi-rtmp-0.7.4.5-ui-custom-v0.1.7-windows-x64
+          name: obs-multi-rtmp-0.7.4.5-ui-custom-v0.1.8-windows-x64
           path: |
-            ${{ runner.temp }}/obs-multi-rtmp-ui-custom-v017/obs-multi-rtmp-0.7.4.5/release/obs-multi-rtmp-0.7.4.5-windows-x64.zip
-            ${{ runner.temp }}/obs-multi-rtmp-ui-custom-v017/obs-multi-rtmp-0.7.4.5/release/obs-multi-rtmp-0.7.4.5-windows-x64-Installer.exe
+            ${{ runner.temp }}/obs-multi-rtmp-ui-custom-v018/obs-multi-rtmp-0.7.4.5/release/obs-multi-rtmp-0.7.4.5-windows-x64.zip
+            ${{ runner.temp }}/obs-multi-rtmp-ui-custom-v018/obs-multi-rtmp-0.7.4.5/release/obs-multi-rtmp-0.7.4.5-windows-x64-Installer.exe
           if-no-files-found: error

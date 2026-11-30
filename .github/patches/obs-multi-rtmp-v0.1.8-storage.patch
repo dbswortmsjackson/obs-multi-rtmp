@@ -1,0 +1,112 @@
+--- a/src/obs-multi-rtmp.cpp
++++ b/src/obs-multi-rtmp.cpp
+@@ -7,10 +7,12 @@
+ #include <QTcpServer>
+ #include <QTcpSocket>
+ #include <QHostAddress>
+ #include <QDateTime>
+ #include <QPointer>
++#include <QStorageInfo>
++#include <QFileInfo>
+ 
+ #include <QFileDialog>
+ #include <QFile>
+ #include <QIODevice>
+ 
+@@ -523,10 +525,11 @@
+         nlohmann::json root;
+         root["schemaVersion"] = 1;
+         // Capability marker consumed by custom OBS docks. Version 1 enables the
+         // local POST /multi-rtmp/key endpoint; older helpers remain read-only.
+         root["writeApiVersion"] = 1;
++        root["storageApiVersion"] = 1;
+         root["source"] = "obs-multi-rtmp";
+         root["updatedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString();
+         root["targets"] = nlohmann::json::array();
+         for (auto* target : GetAllPushWidgets()) {
+             if (!target)
+@@ -624,10 +627,84 @@
+                         WriteHttpResponse(socket, 204, "No Content", QByteArray(), corsOrigin);
+                         return;
+                     }
+ 
+                     const qsizetype bodyStart = headerEnd + 4;
++                    if (method == "POST" && path == "/multi-rtmp/storage") {
++                        // Storage queries are restricted to the local OBS browser dock.
++                        // The HTTP server itself only binds to 127.0.0.1.
++                        if (origin != "null") {
++                            socket->setProperty("monitorRequestHandled", true);
++                            WriteHttpResponse(socket, 403, "Forbidden",
++                                QByteArray("{\"error\":\"local OBS dock origin required\"}"), corsOrigin);
++                            return;
++                        }
++                        if (contentLength <= 0 || contentLength > 4096) {
++                            socket->setProperty("monitorRequestHandled", true);
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"invalid request body size\"}"), QByteArray("null"));
++                            return;
++                        }
++                        if (request.size() < bodyStart + contentLength)
++                            return; // Wait for the complete POST body before handling it.
++                        socket->setProperty("monitorRequestHandled", true);
++
++                        const QByteArray body = request.mid(bodyStart, contentLength);
++                        nlohmann::json payload = nlohmann::json::parse(body.toStdString(), nullptr, false);
++                        if (payload.is_discarded() || !payload.is_object() ||
++                            !payload.contains("directory") || !payload["directory"].is_string()) {
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"record directory is required\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        const std::string directoryUtf8 = payload["directory"].get<std::string>();
++                        if (directoryUtf8.empty() || directoryUtf8.size() > 3072) {
++                            WriteHttpResponse(socket, 400, "Bad Request",
++                                QByteArray("{\"error\":\"record directory is empty or too long\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        const QString directory = QString::fromUtf8(directoryUtf8.data(),
++                            static_cast<qsizetype>(directoryUtf8.size()));
++                        const QFileInfo directoryInfo(directory);
++                        if (!directoryInfo.exists() || !directoryInfo.isDir()) {
++                            WriteHttpResponse(socket, 404, "Not Found",
++                                QByteArray("{\"error\":\"record directory does not exist\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        QStorageInfo storage(directoryInfo.absoluteFilePath());
++                        storage.refresh();
++                        if (!storage.isValid() || !storage.isReady()) {
++                            WriteHttpResponse(socket, 503, "Service Unavailable",
++                                QByteArray("{\"error\":\"recording storage is not ready\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        const qint64 availableBytes = storage.bytesAvailable();
++                        const qint64 freeBytes = storage.bytesFree();
++                        const qint64 totalBytes = storage.bytesTotal();
++                        if (availableBytes < 0 || freeBytes < 0 || totalBytes <= 0) {
++                            WriteHttpResponse(socket, 503, "Service Unavailable",
++                                QByteArray("{\"error\":\"storage capacity is unavailable\"}"), QByteArray("null"));
++                            return;
++                        }
++
++                        nlohmann::json result;
++                        result["ok"] = true;
++                        result["apiVersion"] = 1;
++                        result["availableBytes"] = static_cast<unsigned long long>(availableBytes);
++                        result["freeBytes"] = static_cast<unsigned long long>(freeBytes);
++                        result["totalBytes"] = static_cast<unsigned long long>(totalBytes);
++                        result["rootPath"] = storage.rootPath().toUtf8().toStdString();
++                        const auto resultText = result.dump();
++                        WriteHttpResponse(socket, 200, "OK",
++                            QByteArray(resultText.data(), static_cast<qsizetype>(resultText.size())), QByteArray("null"));
++                        return;
++                    }
++
+                     if (method == "POST" && path == "/multi-rtmp/key") {
+                         // The write endpoint is intentionally limited to local OBS browser docks
+                         // (file:// pages use the opaque Origin "null"). The server itself only
+                         // listens on 127.0.0.1 and never returns credential values.
+                         if (origin != "null") {
